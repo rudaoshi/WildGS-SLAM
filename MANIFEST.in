@@ -1,0 +1,21 @@
+# CUDA/C++ source files needed to compile extensions from sdist
+recursive-include wildgs_slam/lib *.cu *.cpp *.h *.cuh
+
+# lietorch CUDA sources + eigen headers
+recursive-include wildgs_slam/thirdparty/lietorch/lietorch/src *.cu *.cpp
+recursive-include wildgs_slam/thirdparty/lietorch/lietorch/extras *.cu *.cpp
+recursive-include wildgs_slam/thirdparty/lietorch/lietorch/include *.h
+recursive-include wildgs_slam/thirdparty/lietorch/eigen Eigen
+
+# diff-gaussian-rasterization-w-pose
+recursive-include wildgs_slam/thirdparty/diff-gaussian-rasterization-w-pose *.cu *.cpp *.h *.cuh
+recursive-include wildgs_slam/thirdparty/diff-gaussian-rasterization-w-pose/third_party/glm *.hpp *.h
+
+# simple-knn
+recursive-include wildgs_slam/thirdparty/simple-knn *.cu *.cpp *.h
+
+# configs shipped with the package
+recursive-include configs *.yaml *.yml
+
+# misc
+include README.md LICENSE CONTRIBUTING.md

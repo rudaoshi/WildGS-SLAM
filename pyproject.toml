@@ -1,0 +1,97 @@
+[build-system]
+requires = [
+    "setuptools>=68",
+    "wheel",
+    # torch is NOT listed here intentionally — install with:
+    #   pip install --no-build-isolation .
+    # This avoids pip downloading a fresh torch into the isolated build env.
+    # torch must already be installed in the target environment.
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wildgs-slam"
+version = "1.0.0"
+description = "WildGS-SLAM: Monocular Gaussian Splatting SLAM in Dynamic Environments (CVPR 2025)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [
+    { name = "GradientSpaces" },
+]
+keywords = ["SLAM", "Gaussian Splatting", "3D Reconstruction", "Dynamic Scenes", "CVPR2025"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "torch>=2.0",
+    "torchvision",
+    "numpy",
+    "pillow",
+    "imageio",
+    "joblib",
+    "pandas",
+    "scikit-image",
+    "scikit-learn",
+    "scipy",
+    "ninja",
+    "setuptools",
+    "timm==0.9.10",
+    "plyfile>=0.8.1",
+    "tqdm",
+    "opencv-python",
+    "munch",
+    "evo",
+    "open3d",
+    "torchmetrics",
+    "imgviz",
+    "lpips",
+    "rich",
+    "kornia",
+    "mmengine",
+    "colorama",
+    "PyYAML",
+    # torch-scatter must be installed separately from pyg.org:
+    #   pip install torch-scatter -f https://data.pyg.org/whl/torch-{TORCH_VER}+{CUDA_VER}.html
+]
+
+[project.optional-dependencies]
+gui = [
+    "PyOpenGL",
+    "PyOpenGL-accelerate",
+    "pyrender",
+    "PyQt5",
+    "glfw",
+    "PyGLM",
+]
+dev = [
+    "pytest",
+    "black",
+    "ruff",
+]
+
+[project.scripts]
+wildgs-run = "wildgs_slam.__main__:main"
+wildgs-download-model = "wildgs_slam.download_model:main"
+
+[project.urls]
+Homepage = "https://github.com/GradientSpaces/WildGS-SLAM"
+Repository = "https://github.com/GradientSpaces/WildGS-SLAM"
+Paper = "https://arxiv.org/abs/2504.03886"
+
+[tool.setuptools]
+zip-safe = false
+
+[tool.setuptools.package-data]
+wildgs_slam = [
+    "lib/*.cu",
+    "lib/*.cpp",
+    "lib/*.h",
+]
