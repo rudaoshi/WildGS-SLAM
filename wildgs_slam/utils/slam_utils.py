@@ -257,6 +257,67 @@ def get_loss_mapping_uncertainty(
 
     return uncertainty, total_loss
 
+def get_loss_mapping_dynamic(
+    config: Dict,
+    rendered_img: Tensor,
+    viewpoint,
+    uncertainty_map: Tensor,
+    uncertainty_threshold: float = 0.5,
+    initialization: bool = False,
+) -> Tensor:
+    """Compute mapping loss for dynamic Gaussians using inverted uncertainty weights.
+
+    High-uncertainty pixels (dynamic regions) get high weight; low-uncertainty pixels
+    (static regions) get low weight. Only RGB loss is used — depth loss is omitted
+    because monocular depth priors are unreliable for moving objects.
+
+    Args:
+        config: Mapping configuration dictionary.
+        rendered_img: Rendered RGB image from dynamic Gaussians (3, H, W).
+        viewpoint: Camera with ground truth image.
+        uncertainty_map: Per-pixel uncertainty (H, W), already resized to image resolution.
+        uncertainty_threshold: Pixels with uncertainty below this are zeroed out.
+        initialization: If True, skip exposure compensation.
+
+    Returns:
+        Scalar loss tensor.
+    """
+    if initialization:
+        image_ab = rendered_img
+    else:
+        image_ab = torch.exp(viewpoint.exposure_a) * rendered_img + viewpoint.exposure_b
+
+    gt_image = viewpoint.original_image.cuda()
+    _, h, w = gt_image.shape
+    mask_shape = (1, h, w)
+
+    rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
+    rgb_pixel_mask = (gt_image.sum(dim=0) > rgb_boundary_threshold).view(*mask_shape)
+
+    # L1 RGB loss
+    l1_rgb = torch.abs(image_ab * rgb_pixel_mask - gt_image * rgb_pixel_mask)
+
+    # Optional SSIM
+    if config["Training"]["ssim_loss"]:
+        ssim_loss = 1.0 - ssim(image_ab, gt_image)
+        lambda_dssim = config["opt_params"]["lambda_dssim"]
+        rgb_loss = (1.0 - lambda_dssim) * l1_rgb + lambda_dssim * ssim_loss
+    else:
+        rgb_loss = l1_rgb
+
+    # Inverted uncertainty weighting: high uncertainty → high weight
+    # static_w = 0.5 / uncertainty^2 (clamped to [0, 1])
+    static_w = torch.clamp(0.5 / (uncertainty_map.unsqueeze(0) ** 2 + 1e-6), 0.0, 1.0)
+    dyn_w = 1.0 - static_w
+
+    # Zero out weights for pixels below the uncertainty threshold (likely static)
+    dyn_w = dyn_w * (uncertainty_map.unsqueeze(0) > uncertainty_threshold).float()
+
+    rgb_loss = dyn_w * rgb_loss
+
+    return rgb_loss.mean()
+
+
 def get_median_depth(depth, opacity=None, mask=None, return_std=False):
     depth = depth.detach().clone()
     opacity = opacity.detach()

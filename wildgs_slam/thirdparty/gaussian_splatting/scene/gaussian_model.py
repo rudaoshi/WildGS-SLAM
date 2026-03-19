@@ -105,7 +105,7 @@ class GaussianModel:
         if self.active_sh_degree < self.max_sh_degree:
             self.active_sh_degree += 1
 
-    def create_pcd_from_image(self, cam_info, init=False, scale=2.0, depthmap=None):
+    def create_pcd_from_image(self, cam_info, init=False, scale=2.0, depthmap=None, mask=None):
         cam = cam_info
 
         image_ab = (torch.exp(cam.exposure_a)) * cam.original_image + cam.exposure_b
@@ -132,6 +132,25 @@ class GaussianModel:
 
             rgb = o3d.geometry.Image(rgb_raw.astype(np.uint8))
             depth = o3d.geometry.Image(depth_raw.astype(np.float32))
+
+        # If mask is provided, zero out depth at non-masked pixels so that
+        # create_from_rgbd_image only generates 3D points where mask=True.
+        if mask is not None:
+            depth_arr = np.asarray(depth)
+            if isinstance(mask, torch.Tensor):
+                mask_np = mask.cpu().numpy().astype(bool)
+            else:
+                mask_np = np.asarray(mask).astype(bool)
+            # Resize mask to depth dimensions if needed
+            if mask_np.shape != depth_arr.shape:
+                import cv2 as _cv2
+                mask_np = _cv2.resize(
+                    mask_np.astype(np.uint8),
+                    (depth_arr.shape[1], depth_arr.shape[0]),
+                    interpolation=_cv2.INTER_NEAREST,
+                ).astype(bool)
+            depth_arr[~mask_np] = 0.0
+            depth = o3d.geometry.Image(depth_arr.astype(np.float32))
 
         return self.create_pcd_from_image_and_depth(cam, rgb, depth, init)
 
@@ -259,10 +278,10 @@ class GaussianModel:
         )
 
     def extend_from_pcd_seq(
-        self, cam_info, kf_id=-1, init=False, scale=2.0, depthmap=None
+        self, cam_info, kf_id=-1, init=False, scale=2.0, depthmap=None, mask=None
     ):
         fused_point_cloud, features, scales, rots, opacities = (
-            self.create_pcd_from_image(cam_info, init, scale=scale, depthmap=depthmap)
+            self.create_pcd_from_image(cam_info, init, scale=scale, depthmap=depthmap, mask=mask)
         )
         self.extend_from_pcd(
             fused_point_cloud, features, scales, rots, opacities, kf_id
@@ -354,6 +373,10 @@ class GaussianModel:
 
         xyz = self._xyz.detach().cpu().numpy()
         print("Nbr Gaussians: ", xyz.shape)
+        if xyz.shape[0] == 0:
+            import warnings
+            warnings.warn("save_ply: no Gaussians to save, skipping.")
+            return
         normals = np.zeros_like(xyz)
         f_dc = (
             self._features_dc.detach()
