@@ -61,15 +61,6 @@ mapping:
     convert_SHs_python: False
     compute_cov3D_python: False
 
-  dynamic_gaussians:
-    activate: true
-    uncertainty_threshold: 0.5
-    gaussian_update_every: 200
-    gaussian_th: 0.5
-    extent_scale: 0.5
-    final_refine_fraction: 0.25
-    min_dynamic_pixels: 100
-
   uncertainty_params:
     activate: True
     vis_uncertainty_online: False

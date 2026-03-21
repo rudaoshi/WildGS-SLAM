@@ -199,13 +199,10 @@ class SLAM:
             )  # this performs a set of optimizations with RGBD loss to correct
 
         # Evaluate the metrics
-        try:
-            self.mapper.save_all_kf_figs(
-                self.save_dir,
-                iteration="after_refine",
-            )
-        except Exception as _e:
-            self.printer.print(f"save_all_kf_figs failed (non-critical): {_e}", FontColor.MAPPER)
+        self.mapper.save_all_kf_figs(
+            self.save_dir,
+            iteration="after_refine",
+        )
 
         ## Not used, see head comments of the function
         # self._eval_depth_all(ate_statistics, global_scale, r_a, t_a)
@@ -224,10 +221,6 @@ class SLAM:
         )
 
         self.mapper.gaussians.save_ply(f"{self.save_dir}/final_gs.ply")
-
-        # Save dynamic Gaussians if activated
-        if self.mapper.dyn_activate and self.mapper.dyn_gaussians is not None:
-            self.mapper.dyn_gaussians.save_ply(f"{self.save_dir}/final_dynamic_gs.ply")
 
         if self.cfg["mapping"]["uncertainty_params"]["activate"]:
             torch.save(

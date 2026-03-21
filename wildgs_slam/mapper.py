@@ -48,7 +48,6 @@ from wildgs_slam.utils.Printer import Printer, FontColor
 from wildgs_slam.utils.pose_utils import update_pose
 from wildgs_slam.utils.slam_utils import (
     get_loss_mapping,
-    get_loss_mapping_dynamic,
     get_loss_mapping_uncertainty,
     get_loss_tracking,
 )
@@ -146,18 +145,6 @@ class Mapper(object):
 
             self.vis_uncertainty_online = self.uncer_params["vis_uncertainty_online"]
 
-        # Setup dynamic Gaussians (requires uncertainty to be active)
-        dyn_cfg = self.config["mapping"].get("dynamic_gaussians", {})
-        self.dyn_activate = dyn_cfg.get("activate", False) and self.uncertainty_aware
-        if self.dyn_activate:
-            self.dyn_config = munchify(dyn_cfg)
-            self.dyn_gaussians = GaussianModel(self.model_params.sh_degree, config=self.config)
-            self.dyn_gaussians.init_lr(6.0)
-            self.dyn_gaussians.training_setup(self.opt_params)
-            self.dyn_iteration_count = 0
-        else:
-            self.dyn_gaussians = None
-
         # Setup queue object for gui communication
         self.q_main2vis = q_main2vis
         self.q_vis2main = q_vis2main
@@ -246,24 +233,6 @@ class Mapper(object):
                 viewpoint, kf_id=video_idx, init=False, depthmap=viewpoint.depth
             )
 
-            # Initialize dynamic Gaussian points from high-uncertainty pixels
-            if self.dyn_activate and len(self.frame_idxs) > 1:
-                dyn_mask = self._get_dynamic_mask(viewpoint)
-                if dyn_mask is not None:
-                    n_dyn_pixels = dyn_mask.sum().item()
-                    min_req = self.dyn_config.min_dynamic_pixels
-                    if n_dyn_pixels >= min_req:
-                        self.dyn_gaussians.extend_from_pcd_seq(
-                            viewpoint, kf_id=video_idx, init=False,
-                            depthmap=viewpoint.depth, mask=dyn_mask
-                        )
-                        _dbg(
-                            f"[DYN] Added dynamic points from frame {frame_idx}, "
-                            f"dyn_pixels={n_dyn_pixels}, total_dyn_gaussians={self.dyn_gaussians.get_xyz.shape[0]}"
-                        )
-                    else:
-                        _dbg(f"[DYN] Skipped frame {frame_idx}: dyn_pixels={n_dyn_pixels} < min={min_req}")
-
             opt_params = []
             for cam_idx in range(len(self.current_window)):
                 if self.current_window[cam_idx] == 0:
@@ -311,11 +280,10 @@ class Mapper(object):
 
             t_frame_total = time.time() - t_frame_start
             n_gs = self.gaussians.get_xyz.shape[0]
-            n_dyn = self.dyn_gaussians.get_xyz.shape[0] if self.dyn_gaussians is not None else 0
             _dbg(
                 f"[TIMING] Frame {frame_idx} (kf {video_idx}): total={t_frame_total:.2f}s, "
                 f"get_viewpoint={t_get_viewpoint:.2f}s, update_kf={t_update_kf:.2f}s, "
-                f"map_opt={t_map_opt:.2f}s, n_static_gs={n_gs}, n_dyn_gs={n_dyn}"
+                f"map_opt={t_map_opt:.2f}s, n_static_gs={n_gs}"
             )
 
             if self.config['gui']:
@@ -1019,6 +987,7 @@ class Mapper(object):
                     image,
                     depth,
                     viewpoint,
+                    opacity,
                     initialization=True,
                 )
             else:
@@ -1123,22 +1092,19 @@ class Mapper(object):
         # We set the current frame to be chosen by prob at least 50%
         # and the rest frame evenly distribute the remaining prob
         cur_window_prob = 0.5
-        _denom = len(viewpoint_stack) - len(current_window)
-        if _denom == 0:
-            # All frames are in the current window — distribute uniformly
-            prob = np.ones(len(viewpoint_stack)) / len(viewpoint_stack)
-        else:
-            prob = np.full(
-                len(viewpoint_stack),
-                (1 - cur_window_prob) * iters / _denom,
-            )
-            assert viewpoint_kf_idx_stack[-1] == cur_idx
-            if len(current_window) <= len(viewpoint_stack) / 2.0:
-                for view_idx in range(len(viewpoint_kf_idx_stack)):
-                    kf_idx = viewpoint_kf_idx_stack[view_idx]
-                    if kf_idx in current_window:
-                        prob[view_idx] = cur_window_prob * iters / (len(current_window))
-            prob /= prob.sum()
+        prob = np.full(
+            len(viewpoint_stack),
+            (1 - cur_window_prob)
+            * iters
+            / (len(viewpoint_stack) - len(current_window)),
+        )
+        assert viewpoint_kf_idx_stack[-1] == cur_idx
+        if len(current_window) <= len(viewpoint_stack) / 2.0:
+            for view_idx in range(len(viewpoint_kf_idx_stack)):
+                kf_idx = viewpoint_kf_idx_stack[view_idx]
+                if kf_idx in current_window:
+                    prob[view_idx] = cur_window_prob * iters / (len(current_window))
+        prob /= prob.sum()
 
         _t_opt_start = time.time()
         _t_static_total = 0.0
@@ -1179,7 +1145,7 @@ class Mapper(object):
                 ).squeeze(0)
             if not self.uncertainty_aware:
                 loss_mapping += get_loss_mapping(
-                    self.config["mapping"], image, depth, viewpoint
+                    self.config["mapping"], image, depth, viewpoint, opacity
                 )
             else:
                 train_frac = self.uncer_params["train_frac_fix"]
@@ -1285,68 +1251,14 @@ class Mapper(object):
             self.frame_count_log[viewpoint_kf_idx_stack[cam_idx]] += 1
             _t_static_total += time.time() - _t_iter_start
 
-            # --- Dynamic Gaussian optimization path ---
-            _t_dyn_start = time.time()
-            if self.dyn_activate and self.dyn_gaussians.get_xyz.shape[0] > 0:
-                self.dyn_iteration_count += 1
-                dyn_render_pkg = render(
-                    viewpoint, self.dyn_gaussians, self.pipeline_params, self.background
-                )
-                dyn_image = dyn_render_pkg["render"]
-
-                # Get uncertainty map for dynamic weighting
-                with torch.no_grad():
-                    dyn_uncer = self.get_viewpoint_uncertainty_no_grad(viewpoint)
-
-                loss_dyn = get_loss_mapping_dynamic(
-                    self.config["mapping"],
-                    dyn_image,
-                    viewpoint,
-                    dyn_uncer,
-                    uncertainty_threshold=self.dyn_config.uncertainty_threshold,
-                )
-
-                # Isotropic regularization for dynamic Gaussians
-                dyn_scaling = self.dyn_gaussians.get_scaling
-                dyn_iso_loss = torch.abs(dyn_scaling - dyn_scaling.mean(dim=1).view(-1, 1))
-                loss_dyn += 10 * dyn_iso_loss.mean()
-
-                loss_dyn.backward()
-
-                with torch.no_grad():
-                    dyn_vpt = dyn_render_pkg["viewspace_points"]
-                    dyn_vis = dyn_render_pkg["visibility_filter"]
-                    dyn_radii = dyn_render_pkg["radii"]
-
-                    self.dyn_gaussians.max_radii2D[dyn_vis] = torch.max(
-                        self.dyn_gaussians.max_radii2D[dyn_vis], dyn_radii[dyn_vis]
-                    )
-                    self.dyn_gaussians.add_densification_stats(dyn_vpt, dyn_vis)
-
-                    # More aggressive densify/prune for dynamic Gaussians
-                    dyn_update_every = self.dyn_config.gaussian_update_every
-                    if self.dyn_iteration_count % dyn_update_every == 0:
-                        dyn_extent = self.cameras_extent * self.dyn_config.extent_scale
-                        self.dyn_gaussians.densify_and_prune(
-                            self.opt_params.densify_grad_threshold,
-                            self.dyn_config.gaussian_th,
-                            dyn_extent,
-                            self.size_threshold,
-                        )
-
-                    self.dyn_gaussians.optimizer.step()
-                    self.dyn_gaussians.optimizer.zero_grad(set_to_none=True)
-                    self.dyn_gaussians.update_learning_rate(self.dyn_iteration_count)
-            _t_dyn_total += time.time() - _t_dyn_start
-
         # Log timing summary for this map_opt_online call
         _t_opt_total = time.time() - _t_opt_start
         _dbg(
             f"[TIMING] map_opt_online: {iters} iters in {_t_opt_total:.2f}s "
-            f"(static={_t_static_total:.2f}s, dyn={_t_dyn_total:.2f}s, "
-            f"per_iter_static={_t_static_total/max(iters,1)*1000:.1f}ms, "
-            f"per_iter_dyn={_t_dyn_total/max(iters,1)*1000:.1f}ms)"
+            f"(static={_t_static_total:.2f}s, "
+            f"per_iter_static={_t_static_total/max(iters,1)*1000:.1f}ms)"
         )
+
 
         # Online plotting
         if self.online_plotting:
@@ -1360,9 +1272,6 @@ class Mapper(object):
         return gaussian_split
 
     def final_refine(self, iters=26000):
-        if not hasattr(self, "cameras"):
-            self.printer.print("Mapper not initialized, skipping final_refine", FontColor.MAPPER)
-            return
         self.printer.print("Starting final refinement", FontColor.MAPPER)
 
         # Do final update of depths and poses
@@ -1417,7 +1326,7 @@ class Mapper(object):
                 ).squeeze(0)
             if not self.uncertainty_aware:
                 loss_mapping += get_loss_mapping(
-                    self.config["mapping"], image, depth, viewpoint
+                    self.config["mapping"], image, depth, viewpoint, opacity
                 )
             else:
                 train_frac = self.uncer_params["train_frac_fix"]
@@ -1502,67 +1411,6 @@ class Mapper(object):
 
         self.printer.print("Final refinement done", FontColor.MAPPER)
 
-        # --- Dynamic Gaussian final refinement ---
-        if self.dyn_activate and self.dyn_gaussians.get_xyz.shape[0] > 0:
-            dyn_refine_iters = max(1, int(iters * self.dyn_config.final_refine_fraction))
-            self.printer.print(
-                f"Starting dynamic Gaussian refinement ({dyn_refine_iters} iters)",
-                FontColor.MAPPER,
-            )
-            for _ in tqdm(range(dyn_refine_iters), desc="Dynamic refine"):
-                self.dyn_iteration_count += 1
-
-                rand_idx = np.random.choice(range(len(random_viewpoint_stack)))
-                viewpoint = random_viewpoint_stack[rand_idx]
-
-                dyn_render_pkg = render(
-                    viewpoint, self.dyn_gaussians, self.pipeline_params, self.background
-                )
-                dyn_image = dyn_render_pkg["render"]
-
-                with torch.no_grad():
-                    dyn_uncer = self.get_viewpoint_uncertainty_no_grad(viewpoint)
-
-                loss_dyn = get_loss_mapping_dynamic(
-                    self.config["mapping"],
-                    dyn_image,
-                    viewpoint,
-                    dyn_uncer,
-                    uncertainty_threshold=self.dyn_config.uncertainty_threshold,
-                )
-
-                dyn_scaling = self.dyn_gaussians.get_scaling
-                dyn_iso_loss = torch.abs(dyn_scaling - dyn_scaling.mean(dim=1).view(-1, 1))
-                loss_dyn += 10 * dyn_iso_loss.mean()
-
-                loss_dyn.backward()
-
-                with torch.no_grad():
-                    dyn_vpt = dyn_render_pkg["viewspace_points"]
-                    dyn_vis = dyn_render_pkg["visibility_filter"]
-                    dyn_radii = dyn_render_pkg["radii"]
-
-                    self.dyn_gaussians.max_radii2D[dyn_vis] = torch.max(
-                        self.dyn_gaussians.max_radii2D[dyn_vis], dyn_radii[dyn_vis]
-                    )
-                    self.dyn_gaussians.add_densification_stats(dyn_vpt, dyn_vis)
-
-                    dyn_update_every = self.dyn_config.gaussian_update_every
-                    if self.dyn_iteration_count % dyn_update_every == 0:
-                        dyn_extent = self.cameras_extent * self.dyn_config.extent_scale
-                        self.dyn_gaussians.densify_and_prune(
-                            self.opt_params.densify_grad_threshold,
-                            self.dyn_config.gaussian_th,
-                            dyn_extent,
-                            self.size_threshold,
-                        )
-
-                    self.dyn_gaussians.optimizer.step()
-                    self.dyn_gaussians.optimizer.zero_grad(set_to_none=True)
-                    self.dyn_gaussians.update_learning_rate(self.dyn_iteration_count)
-
-            self.printer.print("Dynamic Gaussian refinement done", FontColor.MAPPER)
-
     """
     Viusalization functions
     """
@@ -1615,21 +1463,6 @@ class Mapper(object):
         ssim_loss[opacity < opacity_th] = 0
 
         return ssim_loss
-
-    @torch.no_grad()
-    def _get_dynamic_mask(self, viewpoint: Camera) -> Optional[torch.Tensor]:
-        """Return a boolean mask (H, W) where True = dynamic (high uncertainty) pixels."""
-        if not self.uncertainty_aware or self.uncer_network is None:
-            return None
-        uncertainty = self.get_viewpoint_uncertainty_no_grad(viewpoint)  # (H, W)
-        threshold = self.dyn_config.uncertainty_threshold
-        mask = (uncertainty > threshold)
-        _dbg(
-            f"[DYN] uncertainty stats: min={uncertainty.min():.4f}, max={uncertainty.max():.4f}, "
-            f"mean={uncertainty.mean():.4f}, median={uncertainty.median():.4f}, "
-            f"threshold={threshold}, mask_pixels={mask.sum().item()}/{uncertainty.numel()}"
-        )
-        return mask
 
     @torch.no_grad()
     def get_viewpoint_uncertainty_no_grad(self, viewpoint: Camera) -> torch.Tensor:
@@ -1776,8 +1609,6 @@ class Mapper(object):
                                         iteration or stage of the process. 
                                         Default is "after_refine".
         """
-        if not hasattr(self, 'video_idxs') or not self.video_idxs:
-            return
         video_idxs = self.video_idxs
 
         plot_dir = os.path.join(save_dir, "plots_" + iteration)
