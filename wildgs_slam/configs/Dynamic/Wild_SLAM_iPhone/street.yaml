@@ -2,7 +2,7 @@ inherit_from: ./configs/Dynamic/Wild_SLAM_iPhone/wild_slam_iphone.yaml
 scene: iphone_street
 
 data:
-  input_folder: ROOT_FOLDER_PLACEHOLDER/street
+  input_folder: /root/datasets/Wild_SLAM_iPhone/street
 
 cam:
   fx: 1331.6123046875
