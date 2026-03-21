@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -25,7 +27,8 @@ def get_metric_depth_estimator(cfg: Dict) -> torch.nn.Module:
 
     if "metric3d_vit" in depth_model:
         # Options: metric3d_vit_small, metric3d_vit_large, metric3d_vit_giant2
-        model = torch.hub.load("yvanyin/metric3d", depth_model, pretrain=True)
+        _hub = os.path.join(torch.hub.get_dir(), "yvanyin_metric3d_main")
+        model = torch.hub.load(_hub, depth_model, source="local", pretrain=True)
     elif "dpt2" in depth_model:
         model = _create_dpt2_model(depth_model)
     else:

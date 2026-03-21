@@ -36,6 +36,10 @@ def load_config(path, default_path=None):
     # if yes, load this config first as default
     # if no, use the default path
     if inherit_from is not None:
+        # Resolve relative inherit_from paths relative to the config file's directory
+        import os as _os
+        if not _os.path.isabs(inherit_from):
+            inherit_from = _os.path.join(_os.path.dirname(_os.path.abspath(path)), inherit_from)
         cfg = load_config(inherit_from, default_path)
     elif default_path is not None:
         with open(default_path, 'r') as f:

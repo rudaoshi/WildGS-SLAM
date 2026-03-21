@@ -1,6 +1,7 @@
+import os
 from typing import Dict, List, Tuple, Union
-import numpy as np
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,10 +13,38 @@ as it will cause errors in multipprocessing setup of the SLAM system
 """
 
 
+_FIT3D_TIMM_NAMES = {
+    "dinov2_reg_small_fine": "vit_small_patch14_reg4_dinov2.lvd142m",
+    "dinov2_small_fine": "vit_small_patch14_dinov2.lvd142m",
+    "dinov2_base_fine": "vit_base_patch14_dinov2.lvd142m",
+}
+_FIT3D_WEIGHTS = {
+    "dinov2_reg_small_fine": "dinov2_reg_small_finetuned.pth",
+    "dinov2_small_fine": "dinov2_small_finetuned.pth",
+    "dinov2_base_fine": "dinov2_base_finetuned.pth",
+}
+
+
+def _load_fit3d_model(extractor_model: str) -> nn.Module:
+    """Build a FiT3D model from local timm + cached fine-tuned weights (no network)."""
+    import timm
+
+    timm_name = _FIT3D_TIMM_NAMES[extractor_model]
+    model = timm.create_model(
+        timm_name, pretrained=False, num_classes=0,
+        dynamic_img_size=True, dynamic_img_pad=False,
+    )
+    weights_file = _FIT3D_WEIGHTS[extractor_model]
+    weights_path = os.path.join(torch.hub.get_dir(), "checkpoints", weights_file)
+    state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(state_dict)
+    return model
+
+
 class Fit3DModels(torch.nn.Module):
     def __init__(self, extractor_model, device):
         super().__init__()
-        self.model = torch.hub.load("ywyue/FiT3D", extractor_model).to(device).eval()
+        self.model = _load_fit3d_model(extractor_model).to(device).eval()
 
     def get_intermediate_layers(
         self,
@@ -75,7 +104,10 @@ def get_feature_extractor(cfg: Dict) -> nn.Module:
         return Fit3DModels(extractor_model, device)
     elif extractor_model in ["dinov2_vits14", "dinov2_vits14_reg"]:
         return (
-            torch.hub.load("facebookresearch/dinov2", extractor_model).to(device).eval()
+            torch.hub.load(
+                os.path.join(torch.hub.get_dir(), "facebookresearch_dinov2_main"),
+                extractor_model, source="local",
+            ).to(device).eval()
         )
     else:
         # If use other feature extractor as prior, add code here

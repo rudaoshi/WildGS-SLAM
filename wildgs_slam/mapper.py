@@ -1,6 +1,17 @@
 import os
+import sys
+import time
 import numpy as np
 from tqdm import tqdm
+
+
+def _dbg(msg: str):
+    """Debug log that writes to a file (mp-safe) since subprocess stdout/stderr
+    may not reach nohup log with multiprocessing spawn."""
+    _dbg_path = os.environ.get("WILDGS_DBG_LOG", "/tmp/wildgs_dbg.log")
+    with open(_dbg_path, "a") as f:
+        f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+        f.flush()
 import matplotlib.pyplot as plt
 import matplotlib
 matplotlib.use('Agg')
@@ -194,7 +205,9 @@ class Mapper(object):
                 self.pipe.send("continue")
                 continue
 
+            t_frame_start = time.time()
             viewpoint, invalid = self._get_viewpoint(video_idx, frame_idx)
+            t_get_viewpoint = time.time() - t_frame_start
 
             if invalid:
                 # Only happens when not using metric depth for tracking regularization
@@ -202,9 +215,11 @@ class Mapper(object):
                 self.is_kf[video_idx] = False
                 self.pipe.send("continue")
                 continue  # too few valid pixels from droid depth
-            
+
             # Update the map if depth/pose of any keyframe has been updated
+            t0 = time.time()
             self._update_keyframes_from_frontend()
+            t_update_kf = time.time() - t0
             self.frame_idxs.append(frame_idx)
             self.video_idxs.append(video_idx)
 
@@ -234,11 +249,20 @@ class Mapper(object):
             # Initialize dynamic Gaussian points from high-uncertainty pixels
             if self.dyn_activate and len(self.frame_idxs) > 1:
                 dyn_mask = self._get_dynamic_mask(viewpoint)
-                if dyn_mask is not None and dyn_mask.sum() >= self.dyn_config.min_dynamic_pixels:
-                    self.dyn_gaussians.extend_from_pcd_seq(
-                        viewpoint, kf_id=video_idx, init=False,
-                        depthmap=viewpoint.depth, mask=dyn_mask
-                    )
+                if dyn_mask is not None:
+                    n_dyn_pixels = dyn_mask.sum().item()
+                    min_req = self.dyn_config.min_dynamic_pixels
+                    if n_dyn_pixels >= min_req:
+                        self.dyn_gaussians.extend_from_pcd_seq(
+                            viewpoint, kf_id=video_idx, init=False,
+                            depthmap=viewpoint.depth, mask=dyn_mask
+                        )
+                        _dbg(
+                            f"[DYN] Added dynamic points from frame {frame_idx}, "
+                            f"dyn_pixels={n_dyn_pixels}, total_dyn_gaussians={self.dyn_gaussians.get_xyz.shape[0]}"
+                        )
+                    else:
+                        _dbg(f"[DYN] Skipped frame {frame_idx}: dyn_pixels={n_dyn_pixels} < min={min_req}")
 
             opt_params = []
             for cam_idx in range(len(self.current_window)):
@@ -263,6 +287,7 @@ class Mapper(object):
             self.keyframe_optimizers = torch.optim.Adam(opt_params)
 
             gaussian_split = False
+            t0 = time.time()
             with Lock():
                 if self.config['fast_mode']:
                     # We are in fast mode,
@@ -281,7 +306,17 @@ class Mapper(object):
                 if gaussian_split:
                     # do one more iteration after densify and prune
                     self.map_opt_online(self.current_window, iters=1)
+            t_map_opt = time.time() - t0
             torch.cuda.empty_cache()
+
+            t_frame_total = time.time() - t_frame_start
+            n_gs = self.gaussians.get_xyz.shape[0]
+            n_dyn = self.dyn_gaussians.get_xyz.shape[0] if self.dyn_gaussians is not None else 0
+            _dbg(
+                f"[TIMING] Frame {frame_idx} (kf {video_idx}): total={t_frame_total:.2f}s, "
+                f"get_viewpoint={t_get_viewpoint:.2f}s, update_kf={t_update_kf:.2f}s, "
+                f"map_opt={t_map_opt:.2f}s, n_static_gs={n_gs}, n_dyn_gs={n_dyn}"
+            )
 
             if self.config['gui']:
                 self._send_to_gui(video_idx)
@@ -1105,11 +1140,15 @@ class Mapper(object):
                         prob[view_idx] = cur_window_prob * iters / (len(current_window))
             prob /= prob.sum()
 
+        _t_opt_start = time.time()
+        _t_static_total = 0.0
+        _t_dyn_total = 0.0
         for cur_iter in range(iters):
             self.iteration_count += 1
             self.iterations_after_densify_or_reset += 1
 
             loss_mapping = 0
+            _t_iter_start = time.time()
 
             cam_idx = np.random.choice(np.arange(len(viewpoint_stack)), p=prob)
             viewpoint = viewpoint_stack[cam_idx]
@@ -1244,8 +1283,10 @@ class Mapper(object):
                     self.uncer_optimizer.zero_grad()
 
             self.frame_count_log[viewpoint_kf_idx_stack[cam_idx]] += 1
+            _t_static_total += time.time() - _t_iter_start
 
             # --- Dynamic Gaussian optimization path ---
+            _t_dyn_start = time.time()
             if self.dyn_activate and self.dyn_gaussians.get_xyz.shape[0] > 0:
                 self.dyn_iteration_count += 1
                 dyn_render_pkg = render(
@@ -1296,6 +1337,16 @@ class Mapper(object):
                     self.dyn_gaussians.optimizer.step()
                     self.dyn_gaussians.optimizer.zero_grad(set_to_none=True)
                     self.dyn_gaussians.update_learning_rate(self.dyn_iteration_count)
+            _t_dyn_total += time.time() - _t_dyn_start
+
+        # Log timing summary for this map_opt_online call
+        _t_opt_total = time.time() - _t_opt_start
+        _dbg(
+            f"[TIMING] map_opt_online: {iters} iters in {_t_opt_total:.2f}s "
+            f"(static={_t_static_total:.2f}s, dyn={_t_dyn_total:.2f}s, "
+            f"per_iter_static={_t_static_total/max(iters,1)*1000:.1f}ms, "
+            f"per_iter_dyn={_t_dyn_total/max(iters,1)*1000:.1f}ms)"
+        )
 
         # Online plotting
         if self.online_plotting:
@@ -1572,7 +1623,13 @@ class Mapper(object):
             return None
         uncertainty = self.get_viewpoint_uncertainty_no_grad(viewpoint)  # (H, W)
         threshold = self.dyn_config.uncertainty_threshold
-        return (uncertainty > threshold)
+        mask = (uncertainty > threshold)
+        _dbg(
+            f"[DYN] uncertainty stats: min={uncertainty.min():.4f}, max={uncertainty.max():.4f}, "
+            f"mean={uncertainty.mean():.4f}, median={uncertainty.median():.4f}, "
+            f"threshold={threshold}, mask_pixels={mask.sum().item()}/{uncertainty.numel()}"
+        )
+        return mask
 
     @torch.no_grad()
     def get_viewpoint_uncertainty_no_grad(self, viewpoint: Camera) -> torch.Tensor:

@@ -1,6 +1,12 @@
 """Entry point for `python -m wildgs_slam`."""
-import sys
 import os
+
+# Avoid network requests during model loading (torch.hub, timm, huggingface_hub).
+# All weights must be pre-cached locally.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import sys
 
 import numpy as np
 import torch
@@ -31,7 +37,7 @@ def main():
 
     cfg = config.load_config(args.config)
     setup_seed(cfg["setup_seed"])
-    if cfg["fast_mode"]:
+    if cfg["fast_mode"] and "mapping" in cfg:
         cfg["mapping"]["final_refine_iters"] = 3000
 
     output_dir = cfg["data"]["output"]

@@ -94,4 +94,5 @@ wildgs_slam = [
     "lib/*.cu",
     "lib/*.cpp",
     "lib/*.h",
+    "configs/**/*.yaml",
 ]

@@ -36,6 +36,8 @@ def create_gif_from_directory(directory_path, output_filename, duration=100, onl
 
     # Load images
     images = [Image.open(file) for file in image_files]
+    if not images:
+        return  # Nothing to do
 
     # Convert images to the same mode and size for consistency
     images = [img.convert('RGBA') for img in images]
